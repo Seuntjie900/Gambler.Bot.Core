@@ -36,15 +36,41 @@ namespace Gambler.Bot.Core.Sites
         long uid = 0;
         DateTime lastupdate = new DateTime();
         public static string[] cCurrencies = new string[] { "USDT", "BTC", "LTC", "TRX", "DECOY", "DOGE", "XRP", "ETH", "XLM",
-            "BCH","BNB","SHIB","USDC","ADA","DASH","SOL","ATOM","ETC","EOS","XMR","BTTC","POL","ZEC","DOT","RVN","LINK","DAI",
-            "TUSD","AVAX","NEAR","ZEN","AAVE","ENA","UNI","TON","FDUSD","TRUMP","WBTC","INR","PKR","USD","VND","GHS","KZT","BDT",
-        "KGS","CAD","UZS","AZN","CLP","IDR","KES","MXN","MYR","NGN","THB"};
+            "BCH","BNB","SHIB","USDC","ADA","DASH","SOL","ATOM","ETC","XMR","BTTC","POL","ZEC","DOT","RVN","LINK",
+            "TUSD","AVAX","NEAR","ZEN","AAVE","ENA","UNI","GRAM","FDUSD","TRUMP","WBTC","PEPE","XAUT","USDE","PUMP","USD1",
+            "INR","PKR","USD","VND","GHS","KZT","BDT","ARS",
+        "CAD","UZS","CLP","IDR","KES","MXN","MYR","NGN","THB"};
         string apiversion = "1.1.1";
         QuackSeed currentseed = null;
 
         public DiceConfig DiceSettings { get; set; }
         public RangeDiceConfig RangeDiceSettings { get; set; }
-        Dictionary<string, (bool, string)> balances = new Dictionary<string, (bool, string)>();
+        // mode name -> (isTle, hash, symbol the bonus is tied to or null)
+        Dictionary<string, (bool, string, string)> balances = new Dictionary<string, (bool, string, string)>();
+
+        // The bot API has no endpoint for bonus/TLE balances; the only source is user.balance in a bet
+        // response. Remember the last balance seen per mode+currency so switching modes shows it.
+        Dictionary<string, decimal> modeBalances = new Dictionary<string, decimal>();
+        string ModeBalanceKey() => $"{SelectedGameMode}|{CurrentCurrency?.ToLowerInvariant()}";
+
+        (bool, string, string) CurrentModeInfo()
+        {
+            if (SelectedGameMode != null && balances.TryGetValue(SelectedGameMode, out var info))
+                return info;
+            return (false, null, null);
+        }
+
+        protected override void GameModeChanged()
+        {
+            // A wagering bonus is tied to one currency: switch to it so bets and balance use that coin.
+            var info = CurrentModeInfo();
+            if (!string.IsNullOrWhiteSpace(info.Item3))
+            {
+                var symbol = Currencies.FirstOrDefault(x => x.Equals(info.Item3, StringComparison.OrdinalIgnoreCase)) ?? info.Item3;
+                if (!symbol.Equals(CurrentCurrency, StringComparison.OrdinalIgnoreCase))
+                    CurrentCurrency = symbol;
+            }
+        }
 
         public DuckDice(ILogger logger) : base(logger)
         {
@@ -79,7 +105,7 @@ namespace Gambler.Bot.Core.Sites
             RangeDiceSettings = new RangeDiceConfig() { Edge = 1, MaxRoll = 99.99m, SupportsDouble = false };
             NonceBased = true;
             SupportsBrowserLogin = false;
-            balances.Add("Normal", (false, null));
+            balances["Normal"] = (false, null, null);
         }
 
         void GetBalanceThread()
@@ -159,20 +185,24 @@ namespace Gambler.Bot.Core.Sites
                      {
                          balanceTyps.Add(x.Name);
                      }*/
-                    foreach (var x in balance.wageringBonuses)
+                    // Rebuild on every login so re-logins don't hit duplicate keys and expired bonuses drop off.
+                    balances.Clear();
+                    balances["Normal"] = (false, null, null);
+                    foreach (var x in balance.wageringBonuses ?? Array.Empty<QuackWageringbonus>())
                     {
-                        if (x.status == "active")
+                        if (x.status == "active" && !string.IsNullOrWhiteSpace(x.name))
                         {
-                            balances.Add(x.name, (false, x.hash));
+                            balances[x.name] = (false, x.hash, x.symbol);
                         }
                     }
-                    foreach (var x in balance.tle)
+                    foreach (var x in balance.tle ?? Array.Empty<QuackTle>())
                     {
-                        if (x.status == "active")
+                        if (x.status == "active" && !string.IsNullOrWhiteSpace(x.name))
                         {
-                            balances.Add(x.name, (true, x.hash));
+                            balances[x.name] = (true, x.hash, null);
                         }
                     }
+                    this.GameModes.RemoveAll(x => !balances.ContainsKey(x));
                     foreach(var x in balances.Keys)
                     {
                         if (!this.GameModes.Contains(x))
@@ -180,6 +210,8 @@ namespace Gambler.Bot.Core.Sites
                             this.GameModes.Add(x);
                         }
                     }
+                    if (!balances.ContainsKey(SelectedGameMode))
+                        SelectedGameMode = "Normal";
                    
                     sEmitResponse = await Client.GetStringAsync("bot/stats/" + CurrentCurrency + (string.IsNullOrWhiteSpace(accesstoken) ? "" : "?api_key=" + accesstoken));
                     QuackStatsDetails _Stats = JsonSerializer.Deserialize<QuackStatsDetails>(sEmitResponse);
@@ -343,10 +375,10 @@ namespace Gambler.Bot.Core.Sites
                     Stats.Balance = decimal.Parse(balance.user.balances.main, System.Globalization.NumberFormatInfo.InvariantInfo);
 
                 }
-                else
+                else if (modeBalances.TryGetValue(ModeBalanceKey(), out var modeBalance))
                 {
-                    Stats.Balance = decimal.Parse(balance.user.balances.faucet, System.Globalization.NumberFormatInfo.InvariantInfo);
-
+                    // Bonus/TLE balances aren't available from the API outside of bet responses.
+                    Stats.Balance = modeBalance;
                 }
                 sEmitResponse = await Client.GetStringAsync("stat/" + CurrentCurrency + (string.IsNullOrWhiteSpace(accesstoken) ? "" : "?api_key=" + accesstoken));
                 QuackStatsDetails _Stats = JsonSerializer.Deserialize<QuackStatsDetails>(sEmitResponse);
@@ -370,14 +402,14 @@ namespace Gambler.Bot.Core.Sites
             decimal amount = BetDetails.Amount;
             decimal chance = BetDetails.Chance;
             bool High = BetDetails.High;
-            
+            var mode = CurrentModeInfo();
             duckPlaceBet tmpBet = new duckPlaceBet {
                 amount= amount.ToString("0.00000000", System.Globalization.NumberFormatInfo.InvariantInfo),
                 symbol=CurrentCurrency,
                 chance= chance.ToString("0.00", System.Globalization.NumberFormatInfo.InvariantInfo),
                 isHigh = High,
-                tleHash = balances[SelectedGameMode].Item1 ? balances[SelectedGameMode].Item2 : default,
-                userWageringBonusHash = balances[SelectedGameMode].Item1 ? default : balances[SelectedGameMode].Item2
+                tleHash = mode.Item1 ? mode.Item2 : default,
+                userWageringBonusHash = mode.Item1 ? default : mode.Item2
             };
             StringContent Content = new StringContent(JsonSerializer.Serialize(tmpBet), Encoding.UTF8, "application/json");
             try
@@ -432,6 +464,7 @@ namespace Gambler.Bot.Core.Sites
                 Stats.Wins = newbet.user.wins;
                 Stats.Bets = newbet.user.bets;
                 Stats.Losses = newbet.user.bets - newbet.user.wins;
+                modeBalances[ModeBalanceKey()] = Stats.Balance;
                 callBetFinished(tmp);
                 return tmp;
             }
@@ -522,12 +555,12 @@ namespace Gambler.Bot.Core.Sites
         public async Task<RangeDiceBet> PlaceRangeDiceBet(PlaceRangeDiceBet BetDetails)
         {
             decimal amount = BetDetails.Amount;
-
-            duckPlaceRangeBet placebet = new duckPlaceRangeBet 
-            { amount = BetDetails.Amount.ToString("0.00000000", System.Globalization.NumberFormatInfo.InvariantInfo), 
+            var mode = CurrentModeInfo();
+            duckPlaceRangeBet placebet = new duckPlaceRangeBet
+            { amount = BetDetails.Amount.ToString("0.00000000", System.Globalization.NumberFormatInfo.InvariantInfo),
                 isIn = BetDetails.Type == RangeDiceType.In, symbol = CurrentCurrency,
-                tleHash = balances[SelectedGameMode].Item1 ? balances[SelectedGameMode].Item2:default,
-                userWageringBonusHash = balances[SelectedGameMode].Item1 ? default: balances[SelectedGameMode].Item2 
+                tleHash = mode.Item1 ? mode.Item2:default,
+                userWageringBonusHash = mode.Item1 ? default: mode.Item2
             };
             placebet.range = new int[] { (int)(BetDetails.Min * 100), (int)(BetDetails.Max * 100) };
             StringContent Content = new StringContent(JsonSerializer.Serialize(placebet), Encoding.UTF8, "application/json");
@@ -592,6 +625,7 @@ namespace Gambler.Bot.Core.Sites
                 Stats.Wins = newbet.user.wins;
                 Stats.Bets = newbet.user.bets;
                 Stats.Losses = newbet.user.bets - newbet.user.wins;
+                modeBalances[ModeBalanceKey()] = Stats.Balance;
                 callBetFinished(tmp);
                 return tmp;
             }
